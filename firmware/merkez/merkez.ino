@@ -11,6 +11,7 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <esp_wifi.h>
+#include <Preferences.h>
 
 #if CONFIG_IDF_TARGET_ESP32
   #include "soc/soc.h"
@@ -144,6 +145,7 @@ bool setAnchorTehlike(const uint8_t* mac, uint8_t seviye) {
             char buf[32]; char ms[13]; mac2s(mac, ms);
             sprintf(buf, "TEHLIKE:%s:%d", ms+6, seviye);
             msg(buf);
+            saveAnchorConfig();
             return true;
         }
     }
@@ -193,6 +195,7 @@ bool addAnchorFromSerial(const String& command) {
         if(memcmp(anchor_isimleri[i].mac,mac,6)==0){
             strncpy(anchor_isimleri[i].ad,name.c_str(),19); anchor_isimleri[i].ad[19]='\0';
             if(sektor.length()>0){ strncpy(anchor_isimleri[i].sektor,sektor.c_str(),19); anchor_isimleri[i].sektor[19]='\0'; }
+            saveAnchorConfig();
             return true;
         }
     }
@@ -201,7 +204,9 @@ bool addAnchorFromSerial(const String& command) {
     strncpy(anchor_isimleri[anchor_isim_sayisi].ad,name.c_str(),19); anchor_isimleri[anchor_isim_sayisi].ad[19]='\0';
     strncpy(anchor_isimleri[anchor_isim_sayisi].sektor,sektor.c_str(),19); anchor_isimleri[anchor_isim_sayisi].sektor[19]='\0';
     anchor_isimleri[anchor_isim_sayisi].tehlike=0;
-    anchor_isim_sayisi++; return true;
+    anchor_isim_sayisi++;
+    saveAnchorConfig();
+    return true;
 }
 
 void recv_cb(const esp_now_recv_info_t *info, const uint8_t *d, int len) {
@@ -371,7 +376,57 @@ void oledDraw(){
 }
 #endif
 
+// ── Preferences ile Kalıcı Depolama ──
+Preferences prefs;
+
+void saveAnchorConfig() {
+    prefs.begin("anchors", false);
+    prefs.putInt("cnt", anchor_isim_sayisi);
+    for (int i = 0; i < anchor_isim_sayisi; i++) {
+        char key[8];
+        sprintf(key, "a%dm", i);
+        prefs.putBytes(key, anchor_isimleri[i].mac, 6);
+        sprintf(key, "a%dd", i);
+        prefs.putString(key, anchor_isimleri[i].ad);
+        sprintf(key, "a%ds", i);
+        prefs.putString(key, anchor_isimleri[i].sektor);
+        sprintf(key, "a%dt", i);
+        prefs.putUChar(key, anchor_isimleri[i].tehlike);
+    }
+    prefs.end();
+    Serial.printf("SAVED: %d anchor\n", anchor_isim_sayisi);
+}
+
+void loadAnchorConfig() {
+    prefs.begin("anchors", true);
+    int cnt = prefs.getInt("cnt", 0);
+    if (cnt > 30) cnt = 30;
+    for (int i = 0; i < cnt; i++) {
+        char key[8];
+        sprintf(key, "a%dm", i);
+        prefs.getBytes(key, anchor_isimleri[i].mac, 6);
+        sprintf(key, "a%dd", i);
+        String ad = prefs.getString(key, "");
+        strncpy(anchor_isimleri[i].ad, ad.c_str(), 19);
+        anchor_isimleri[i].ad[19] = '\0';
+        sprintf(key, "a%ds", i);
+        String sektor = prefs.getString(key, "");
+        strncpy(anchor_isimleri[i].sektor, sektor.c_str(), 19);
+        anchor_isimleri[i].sektor[19] = '\0';
+        sprintf(key, "a%dt", i);
+        anchor_isimleri[i].tehlike = prefs.getUChar(key, 0);
+    }
+    anchor_isim_sayisi = cnt;
+    prefs.end();
+    if (cnt > 0) Serial.printf("LOADED: %d anchor\n", cnt);
+    else Serial.println("LOADED: kayitli anchor yok");
+}
+
 void setup(){
+    #if CONFIG_IDF_TARGET_ESP32
+    WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG,0);
+    #endif
+    loadAnchorConfig();
     #if CONFIG_IDF_TARGET_ESP32
     WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG,0);
     #endif
