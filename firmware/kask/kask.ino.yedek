@@ -1,0 +1,415 @@
+/*
+ * ESP32-C3 KASK — Maden İşçi Kaskı
+ *
+ * ESP32-C3 SuperMini için optimize edildi.
+ * Sensörler opsiyonel — tanımlanmazsa yalın çalışır.
+ *
+ * Opsiyonel Sensörler (tanımla/aç):
+ *   #define SENSOR_DHT    // DHT22 sıcaklık/nem (GPIO 4)
+ *   #define SENSOR_MQ7    // MQ-7 CO gaz (GPIO 3 ADC)
+ *   #define SENSOR_MPU    // MPU6050 IMU (I2C)
+ *   #define SENSOR_BUTON  // Acil buton (GPIO 0)
+ *   #define SENSOR_BUZZER // Buzzer (GPIO 10)
+ *
+ * ESP32-C3 Pin Haritası:
+ *   Built-in LED → GPIO 8
+ *   I2C: SDA=5, SCL=6 (dahili OLED)
+ *   ADC: GPIO 0-4
+ *   USB-C: built-in serial/JTAG
+ *
+ * ESP-NOW: Her 100ms'de bir genişletilmiş paket gönderir.
+ * Sabit anchor'lar alıp merkeze raporlar.
+ */
+
+#include <esp_now.h>
+#include <WiFi.h>
+
+// ── ESP32-C3 güvenli brownout ──
+#if CONFIG_IDF_TARGET_ESP32C3
+  #include "esp_private/periph_ctrl.h"
+  // C3'te RTC_CNTL brownout register farklı, opsiyonel
+#else
+  #include "soc/soc.h"
+  #include "soc/rtc_cntl_reg.h"
+#endif
+
+// ═══════════════════════════════════════════════════════
+// OPSİYONEL SENSÖRLER — İHTİYACA GÖRE TANIMLA
+// ═══════════════════════════════════════════════════════
+
+// #define SENSOR_DHT
+// #define SENSOR_MQ7
+// #define SENSOR_MPU
+// #define SENSOR_BUTON     // Acil buton (GPIO 0 — ESP32-C3'te strapping!)
+// #define SENSOR_BUZZER
+
+// ── Opsiyonel OLED (Kask durumu gösterir) ──
+#define OLED_OPSIYONEL
+#ifdef OLED_OPSIYONEL
+  #include <Wire.h>
+  #include <Adafruit_GFX.h>
+  #include <Adafruit_SSD1306.h>
+  #define SCREEN_WIDTH 128
+  #define SCREEN_HEIGHT 64
+  #define OLED_SDA 6
+  #define OLED_SCL 7  // C6'da calisan pinlerle dene
+  #define OLED_RESET -1
+  Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+#endif
+
+// ── Pin tanımları ─────────────────────────────────────
+#define PIN_LED        8   // Built-in LED (ESP32-C3 SuperMini)
+
+// Sensör pinleri (tanımlandıysa)
+#ifdef SENSOR_DHT
+  #include <DHT.h>
+  #define PIN_DHT      4
+  #define DHT_TIPI     DHT22
+  DHT dht(PIN_DHT, DHT_TIPI);
+  bool dht_mevcut = false;
+#endif
+
+#ifdef SENSOR_MQ7
+  #define PIN_MQ7      3   // ADC1_CH3 (ESP32-C3'te GPIO 0-4 ADC)
+#endif
+
+#ifdef SENSOR_MPU
+  #include <Wire.h>
+  #include <MPU6050.h>
+  #define I2C_SDA      8
+  #define I2C_SCL      9
+  MPU6050 mpu;
+  bool mpu_mevcut = false;
+#endif
+
+#ifdef SENSOR_BUTON
+  #define PIN_BUTON    0   // ESP32-C3'te GPIO 0 strapping! Dikkatli kullan
+#endif
+
+#ifdef SENSOR_BUZZER
+  #define PIN_BUZZER   10
+#endif
+
+// ── ESP-NOW ────────────────────────────────────────────
+#define CMD_NEW_NODE_READY   3
+#define MOD_BEKLEME     0
+#define MOD_KALIBRASYON 1
+#define MOD_TAKIP       2
+
+int mevcut_mod = MOD_BEKLEME;
+
+// ── Genişletilmiş kask paketi (≈30 byte) ──────────────
+typedef struct {
+    uint8_t  paket_turu;     // 2 = takip sinyali
+    uint8_t  kask_mac[6];    // kaskın kendi MAC'i
+    int8_t   kask_rssi;      // kaskın WiFi RSSI'si
+    // Sensör verileri (sensör yoksa 0/NaN)
+    float    sicaklik;       // °C
+    float    nem;            // %RH
+    uint16_t gaz_seviye;     // 0-4095
+    int16_t  ivme_x;         // mg
+    int16_t  ivme_y;
+    int16_t  ivme_z;
+    uint8_t  durum_flags;    // bitfield
+    uint8_t  pil_seviye;     // 0-100 (%)
+} __attribute__((packed)) kask_paket_t;
+
+kask_paket_t gidecek;
+
+// ── ESP-NOW ──────────────────────────────────────────
+uint8_t broadcastAddress[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+unsigned long son_gonderim = 0;
+const int GONDERIM_ARALIGI_MS = 100;  // 10 Hz
+
+// ── Helper ────────────────────────────────────────────
+void macToStr(const uint8_t *mac, char *out) {
+    sprintf(out, "%02X%02X%02X%02X%02X%02X",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+// ── Sensör okuyucular ─────────────────────────────────
+void sensorleriOku() {
+    // Varsayılan: yok/sıfır
+    gidecek.sicaklik = -273.0f;
+    gidecek.nem = -1.0f;
+    gidecek.gaz_seviye = 0;
+    gidecek.ivme_x = 0;
+    gidecek.ivme_y = 0;
+    gidecek.ivme_z = 0;
+
+    #ifdef SENSOR_DHT
+    if (dht_mevcut) {
+        float t = dht.readTemperature();
+        float h = dht.readHumidity();
+        if (!isnan(t)) gidecek.sicaklik = t;
+        if (!isnan(h)) gidecek.nem = h;
+    }
+    #endif
+
+    #ifdef SENSOR_MQ7
+    gidecek.gaz_seviye = analogRead(PIN_MQ7);
+    #endif
+
+    #ifdef SENSOR_MPU
+    if (mpu_mevcut) {
+        int16_t ax, ay, az, gx, gy, gz;
+        mpu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
+        gidecek.ivme_x = ax;
+        gidecek.ivme_y = ay;
+        gidecek.ivme_z = az;
+    }
+    #endif
+}
+
+void alarmlariKontrolEt() {
+    uint8_t flags = 0;
+
+    #ifdef SENSOR_BUTON
+    if (digitalRead(PIN_BUTON) == LOW) {
+        flags |= (1 << 0);  // acil buton
+    }
+    #endif
+
+    #ifdef SENSOR_MQ7
+    if (gidecek.gaz_seviye > 1200) {
+        flags |= (1 << 2);  // gaz alarmı
+    }
+    #endif
+
+    #ifdef SENSOR_DHT
+    if (gidecek.sicaklik > 45.0f || (gidecek.sicaklik < -5.0f && gidecek.sicaklik > -200.0f)) {
+        flags |= (1 << 3);  // sıcaklık alarmı
+    }
+    #endif
+
+    // Buzzer kontrolü
+    #ifdef SENSOR_BUZZER
+    if (flags & (1 << 0)) {
+        digitalWrite(PIN_BUZZER, HIGH);
+        digitalWrite(PIN_LED, HIGH);
+    } else if (flags & (1 << 2)) {
+        if ((millis() / 300) % 2 == 0) digitalWrite(PIN_BUZZER, HIGH);
+        else digitalWrite(PIN_BUZZER, LOW);
+        digitalWrite(PIN_LED, HIGH);
+    } else {
+        digitalWrite(PIN_BUZZER, LOW);
+        digitalWrite(PIN_LED, LOW);
+    }
+    #else
+    // Sensörsüz: sadece LED durumu
+    if (flags > 0) {
+        digitalWrite(PIN_LED, HIGH);
+    } else {
+        digitalWrite(PIN_LED, LOW);
+    }
+    #endif
+
+    gidecek.durum_flags = flags;
+}
+
+// ── ESP-NOW callback'ler ──────────────────────────────
+// ESP32-C3 vs ESP32 farklı callback imzası
+#if CONFIG_IDF_TARGET_ESP32C3
+void gonderimSonucu(const esp_now_send_info_t *send_info, esp_now_send_status_t status) {
+#else
+void gonderimSonucu(const uint8_t *mac, esp_now_send_status_t status) {
+#endif
+    if (status != ESP_NOW_SEND_SUCCESS) {
+        Serial.println("GONDERIM_HATA");
+    }
+}
+
+void veriAlindi(const esp_now_recv_info_t *recv_info, const uint8_t *data, int len) {
+    if (len == sizeof(uint8_t)) {
+        uint8_t komut = data[0];
+        if (komut == 1) { mevcut_mod = MOD_KALIBRASYON; Serial.println("MOD:KALIBRASYON"); }
+        else if (komut == 2) { mevcut_mod = MOD_TAKIP; Serial.println("MOD:TAKIP"); }
+    }
+}
+
+void mesajGonder() {
+    uint8_t mac[6];
+    WiFi.macAddress(mac);
+    memcpy(gidecek.kask_mac, mac, 6);
+    gidecek.kask_rssi = (int8_t)WiFi.RSSI();
+    gidecek.paket_turu = 2;
+    gidecek.pil_seviye = 100;  // sensör yoksa 100 varsay
+
+    sensorleriOku();
+    alarmlariKontrolEt();
+
+    esp_now_send(broadcastAddress, (uint8_t *)&gidecek, sizeof(gidecek));
+}
+
+// ── Setup ──────────────────────────────────────────────
+void setup() {
+    #if !CONFIG_IDF_TARGET_ESP32C3
+    WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+    #endif
+
+    Serial.begin(115200);
+    delay(100);
+    Serial.println("\n--- ESP32-C3 KASK ---");
+
+    pinMode(PIN_LED, OUTPUT);
+    digitalWrite(PIN_LED, LOW);
+    Serial.println("PINLER HAZIR");
+
+    #ifdef OLED_OPSIYONEL
+    Serial.println("[OLED] Wire.begin basliyor...");
+    Wire.begin(OLED_SDA, OLED_SCL);
+    Serial.println("[OLED] Wire.begin tamam");
+    delay(50);
+
+    Serial.println("[OLED] display.begin deniyor...");
+    bool oled_ok = display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+    Serial.print("[OLED] ");
+    if (oled_ok) Serial.println("0x3C BASARILI");
+    else Serial.println("0x3C BASARISIZ");
+
+    if (oled_ok) {
+        display.clearDisplay();
+        display.setTextSize(2);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(10, 5);
+        display.print("KASK");
+        display.display();
+        delay(800);
+    }
+    #endif
+
+    #ifdef SENSOR_BUTON
+    pinMode(PIN_BUTON, INPUT_PULLUP);
+    #endif
+
+    #ifdef SENSOR_BUZZER
+    pinMode(PIN_BUZZER, OUTPUT);
+    digitalWrite(PIN_BUZZER, LOW);
+    #endif
+
+    // ── I2C (MPU6050 için) ──
+    #ifdef SENSOR_MPU
+    Wire.begin(I2C_SDA, I2C_SCL);
+    mpu.initialize();
+    delay(100);
+    if (mpu.testConnection()) {
+        mpu_mevcut = true;
+        Serial.println("[MPU6050] Hazir");
+    } else {
+        Serial.println("[MPU6050] Bulunamadi!");
+    }
+    #endif
+
+    // ── DHT22 ──
+    #ifdef SENSOR_DHT
+    dht.begin();
+    delay(100);
+    float t = dht.readTemperature();
+    if (!isnan(t)) {
+        dht_mevcut = true;
+        Serial.println("[DHT22] Hazir");
+    } else {
+        Serial.println("[DHT22] Bulunamadi!");
+    }
+    #endif
+
+    Serial.println("sizeof(paket): " + String(sizeof(kask_paket_t)));
+
+    // ── ESP-NOW ──
+    WiFi.mode(WIFI_STA);
+    delay(10);
+
+    if (esp_now_init() != ESP_OK) {
+        Serial.println("ESP-NOW basarisiz!");
+        return;
+    }
+
+    esp_now_peer_info_t peerInfo;
+    memcpy(peerInfo.peer_addr, broadcastAddress, 6);
+    peerInfo.channel = 1;
+    peerInfo.encrypt = false;
+    peerInfo.ifidx = WIFI_IF_STA;
+    esp_now_add_peer(&peerInfo);
+    esp_now_register_recv_cb(veriAlindi);
+    esp_now_register_send_cb(gonderimSonucu);
+
+    // Boot sinyali — 2 kez LED yak
+    digitalWrite(PIN_LED, HIGH);
+    delay(150);
+    digitalWrite(PIN_LED, LOW);
+    delay(150);
+    digitalWrite(PIN_LED, HIGH);
+    delay(150);
+    digitalWrite(PIN_LED, LOW);
+
+    // Merkeze yeni node bildir
+    uint8_t komut = CMD_NEW_NODE_READY;
+    esp_now_send(broadcastAddress, &komut, sizeof(komut));
+
+    uint8_t mac[6];
+    WiFi.macAddress(mac);
+    char macBuf[13];
+    macToStr(mac, macBuf);
+    Serial.printf("MAC:%s\n", macBuf);
+    Serial.println("HAZIR");
+}
+
+// ── Loop ───────────────────────────────────────────────
+void loop() {
+    // Seri port komutları
+    if (Serial.available() > 0) {
+        String emir = Serial.readStringUntil('\n');
+        emir.trim();
+        if (emir == "START_CALIB") mevcut_mod = MOD_KALIBRASYON;
+        else if (emir == "STOP_CALIB") mevcut_mod = MOD_TAKIP;
+        else if (emir == "RESET") mevcut_mod = MOD_BEKLEME;
+        else if (emir == "SENSOR") {
+            sensorleriOku();
+            Serial.printf("SENSOR_OKU:%.1f,%.1f,%d,%d,%d,%d,%d\n",
+                gidecek.sicaklik, gidecek.nem, gidecek.gaz_seviye,
+                gidecek.ivme_x, gidecek.ivme_y, gidecek.ivme_z);
+        }
+        else if (emir == "TEST_OLED") {
+            #ifdef OLED_OPSIYONEL
+            display.clearDisplay();
+            display.setTextSize(1);
+            display.setTextColor(SSD1306_WHITE);
+            display.setCursor(0, 0); display.print("TEST");
+            display.display();
+            delay(500);
+            #endif
+            Serial.println("OLED_OK");
+        }
+        else if (emir == "TEST_LED") {
+            digitalWrite(PIN_LED, HIGH);
+            delay(300);
+            digitalWrite(PIN_LED, LOW);
+            Serial.println("LED_OK");
+        }
+    }
+
+    // Gönderim: sadece TAKIP modunda
+    if (mevcut_mod == MOD_TAKIP) {
+        if (millis() - son_gonderim >= GONDERIM_ARALIGI_MS) {
+            mesajGonder();
+            son_gonderim = millis();
+        }
+    }
+
+    // OLED güncelleme (1sn)
+    #ifdef OLED_OPSIYONEL
+    static unsigned long son_oled = 0;
+    if (millis() - son_oled > 1000) {
+        son_oled = millis();
+        display.clearDisplay();
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+
+        // TEST: sadece 1 satır kısa yazı
+        display.setCursor(5, 5);
+        display.print("KASK");
+
+        display.display();
+    }
+    #endif
+}

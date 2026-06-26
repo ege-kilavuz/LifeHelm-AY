@@ -1,0 +1,439 @@
+/*
+ * ESP32-C6 MERKEZ v2 — Maden Merkez İstasyonu
+ *
+ * ESP32-C6 için optimize edildi. OLED opsiyonel.
+ *
+ * Görevi:
+ *   - ESP-NOW ile tüm raporları (tur=3) topla
+ *   - Hem eski (8 byte) hem yeni (37 byte) rapor formatını parse et
+ *   - Sensör verilerini seri porta aktar
+ *   - Kalibrasyon yönetimi (START/STOP komutları)
+ *   - Opsiyonel OLED'de özet bilgi göster
+ *
+ * Seri Port Çıktı Formatları:
+ *   Takip (yeni): D:<aMAC>:<kMAC>:<aRSSI>:<kRSSI>:<T>:<H>:<gas>:<ix>:<iy>:<iz>:<flags>:<pil>
+ *   Takip (eski): D:<aMAC>:<kMAC>:<rssi>
+ *   Kalibrasyon:  C:<araci>:<orijin>:<rssi>
+ *   Keşif:        NEW_NODE:<MAC>
+ *   Alarm:        ALARM:<kMAC>:<gaz>:<sicaklik>:<flags>
+ */
+
+#include <esp_now.h>
+#include <WiFi.h>
+
+// ── Opsiyonel OLED ──
+#define OLED_OPSIYONEL
+#ifdef OLED_OPSIYONEL
+  #include <Wire.h>
+  #include <Adafruit_GFX.h>
+  #include <Adafruit_SSD1306.h>
+  #define SCREEN_WIDTH 128
+  #define SCREEN_HEIGHT 64
+  #define OLED_SDA 6
+  #define OLED_SCL 7
+  #define OLED_RESET -1
+  Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+#endif
+
+// ── I2C tarama (debug) ──
+void i2cTara() {
+    Serial.print("[I2C] Taranıyor (SDA:");
+    Serial.print(OLED_SDA);
+    Serial.print(" SCL:");
+    Serial.print(OLED_SCL);
+    Serial.print(")...");
+    int adet = 0;
+    for (uint8_t addr = 1; addr < 127; addr++) {
+        Wire.beginTransmission(addr);
+        if (Wire.endTransmission() == 0) {
+            Serial.printf(" 0x%02X", addr);
+            adet++;
+        }
+    }
+    if (adet == 0) Serial.print(" (cihaz yok)");
+    Serial.println();
+}
+
+// ── Brownout (ESP32 klasik hariç C3/C6'da gerekmez) ──
+#if CONFIG_IDF_TARGET_ESP32
+  #include "soc/soc.h"
+  #include "soc/rtc_cntl_reg.h"
+#endif
+
+#define CMD_START_CALIB    1
+#define CMD_STOP_CALIB     2
+#define CMD_NEW_NODE_READY 3
+
+int mevcut_mod = 0; // 0: Bekleme, 1: Kalibrasyon, 2: Takip
+unsigned long son_rapor = 0;
+int bagli_kask_sayisi = 0;
+int bagli_anchor_sayisi = 0;
+
+// ── ESKİ 8-byte paket ──
+typedef struct {
+    uint8_t paket_turu;
+    uint8_t orijin_mac[6];
+    int8_t  rssi;
+} __attribute__((packed)) eski_paket_t;
+
+// ── YENİ rapor paketi (anchor → merkez, ≈37 byte) ──
+typedef struct {
+    uint8_t  paket_turu;     // 3
+    uint8_t  anchor_mac[6];
+    int8_t   anchor_rssi;
+    uint8_t  kask_mac[6];
+    int8_t   kask_rssi;
+    float    sicaklik;
+    float    nem;
+    uint16_t gaz_seviye;
+    int16_t  ivme_x, ivme_y, ivme_z;
+    uint8_t  durum_flags;
+    uint8_t  pil_seviye;
+} __attribute__((packed)) rapor_paket_t;
+
+uint8_t broadcastAddress[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+// ── Hata/status mesajı (OLED'de gösterilecek) ──
+char son_hata[64] = "";
+unsigned long son_hata_zaman = 0;
+#define HATA_GOSTER_SURE 5000  // 5sn göster
+
+void hataGoster(const char *msg) {
+    strncpy(son_hata, msg, sizeof(son_hata) - 1);
+    son_hata_zaman = millis();
+    Serial.print("[OLED] "); Serial.println(msg);
+}
+
+// ── Kask takip seti ──
+#define MAX_KASK 20
+typedef struct {
+    uint8_t mac[6];
+    unsigned long son_guncelleme;
+    bool aktif;
+} kask_kayit_t;
+kask_kayit_t kasklar[MAX_KASK];
+int kask_sayisi = 0;
+
+// ── Helper ──
+void macToStr(const uint8_t *mac, char *out) {
+    sprintf(out, "%02X%02X%02X%02X%02X%02X",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+void kaskKaydet(const uint8_t *mac) {
+    unsigned long now = millis();
+    for (int i = 0; i < kask_sayisi; i++) {
+        if (memcmp(kasklar[i].mac, mac, 6) == 0) {
+            kasklar[i].son_guncelleme = now;
+            kasklar[i].aktif = true;
+            return;
+        }
+    }
+    if (kask_sayisi < MAX_KASK) {
+        memcpy(kasklar[kask_sayisi].mac, mac, 6);
+        kasklar[kask_sayisi].son_guncelleme = now;
+        kasklar[kask_sayisi].aktif = true;
+        kask_sayisi++;
+        bagli_kask_sayisi = kask_sayisi;
+        char macBuf[13];
+        macToStr(mac, macBuf);
+        Serial.printf("NEW_NODE:%s\n", macBuf);
+    }
+}
+
+#ifdef OLED_OPSIYONEL
+void ekraniGuncelle() {
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+
+    // ── 1. satır: Mod ──
+    const char* mod_adlari[3] = {"BEKLEME", "KALIBRAS", "TAKIP"};
+    display.setCursor(0, 0);
+    display.print("MERKEZ ");
+    display.print(mod_adlari[mevcut_mod]);
+
+    // ── 2. satır: Kask / Anchor ──
+    display.setCursor(0, 11);
+    display.print("Kask:");
+    display.print(bagli_kask_sayisi);
+    display.setCursor(56, 11);
+    display.print("Ank:");
+    display.print(bagli_anchor_sayisi);
+    display.setCursor(96, 11);
+    display.print("WiFi:");
+    display.print(WiFi.RSSI());
+    display.print("d");
+
+    // ── 3. satır: Son paket ──
+    display.setCursor(0, 22);
+    display.print("Son:");
+    if (son_rapor > 0) {
+        unsigned long sn = (millis() - son_rapor) / 1000;
+        if (sn < 60) {
+            display.print(sn); display.print("sn");
+        } else {
+            display.print(sn / 60); display.print("dk");
+        }
+        if (bagli_kask_sayisi > 0) {
+            char buf[13];
+            for (int i = 0; i < kask_sayisi; i++) {
+                if (kasklar[i].aktif) {
+                    macToStr(kasklar[i].mac, buf);
+                    display.setCursor(40, 22);
+                    display.print(buf + 6);  // son 6 karakter
+                    break;
+                }
+            }
+        }
+    } else {
+        display.print("---");
+    }
+
+    // ── 4. satır: Son hata / durum ──
+    display.setCursor(0, 33);
+    if (son_hata[0] && millis() - son_hata_zaman < HATA_GOSTER_SURE) {
+        display.print("! ");
+        display.print(son_hata);
+    } else if (mevcut_mod == 0) {
+        display.print("Kask bekleniyor...");
+    } else if (mevcut_mod == 1) {
+        display.print("Kalibrasyon devam");
+    } else if (bagli_kask_sayisi == 0) {
+        display.print("Kask yok! Kalibrasyon gerek");
+    } else {
+        display.print("Her sey yolunda");
+    }
+
+    // ── 5. satır: Çizgi + uptime ──
+    display.drawFastHLine(0, 46, 128, SSD1306_WHITE);
+    display.setCursor(0, 50);
+    unsigned long sn = millis() / 1000;
+    display.print("Up: ");
+    if (sn > 3600) { display.print(sn / 3600); display.print("s "); }
+    display.print((sn % 3600) / 60);
+    display.print("m ");
+    if (sn % 60 < 10) display.print("0");
+    display.print(sn % 60);
+    display.print("s");
+
+    display.display();
+}
+#endif
+
+void OnDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingData, int len) {
+    // ── Yeni node keşif ──
+    if (len == sizeof(uint8_t)) {
+        uint8_t komut = *incomingData;
+        if (komut == CMD_NEW_NODE_READY) {
+            char macStr[13];
+            macToStr(recv_info->src_addr, macStr);
+            Serial.printf("NEW_NODE:%s\n", macStr);
+            bagli_anchor_sayisi++;
+            #ifdef OLED_OPSIYONEL
+            ekraniGuncelle();
+            #endif
+        }
+        return;
+    }
+
+    // ── Rapor paketi (tur=3) ──
+    if (len >= (int)sizeof(rapor_paket_t) && incomingData[0] == 3) {
+        rapor_paket_t gelen;
+        memcpy(&gelen, incomingData, sizeof(gelen));
+        son_rapor = millis();
+
+        char aMac[13], kMac[13];
+        macToStr(gelen.anchor_mac, aMac);
+        macToStr(gelen.kask_mac, kMac);
+        kaskKaydet(gelen.kask_mac);
+
+        #ifdef OLED_OPSIYONEL
+        // OLED'de kısa hata mesajı göster (anchor'dan paket)
+        char buf[32];
+        snprintf(buf, sizeof(buf), "Pkt: %s->%s RSSI:%d", aMac+6, kMac+6, gelen.anchor_rssi);
+        hataGoster(buf);
+        #endif
+
+        // Sensör verisi var mı?
+        bool sensor_var = (gelen.sicaklik > -200.0f);
+
+        if (sensor_var) {
+            Serial.printf("D:%s:%s:%d:%d:%.1f:%.1f:%d:%d:%d:%d:%d:%d\n",
+                aMac, kMac,
+                gelen.anchor_rssi, gelen.kask_rssi,
+                gelen.sicaklik, gelen.nem, gelen.gaz_seviye,
+                gelen.ivme_x, gelen.ivme_y, gelen.ivme_z,
+                gelen.durum_flags, gelen.pil_seviye);
+        } else {
+            Serial.printf("D:%s:%s:%d\n", aMac, kMac, gelen.anchor_rssi);
+        }
+
+        // Alarm
+        if (sensor_var && gelen.durum_flags > 0) {
+            Serial.printf("ALARM:%s:%d:%.1f:%d\n",
+                kMac, gelen.gaz_seviye, gelen.sicaklik, gelen.durum_flags);
+        }
+
+        #ifdef OLED_OPSIYONEL
+        ekraniGuncelle();
+        #endif
+        return;
+    }
+
+    // ── ESKİ 8-byte format ──
+    if (len == sizeof(eski_paket_t) && incomingData[0] == 3) {
+        eski_paket_t gelenEski;
+        memcpy(&gelenEski, incomingData, sizeof(gelenEski));
+        son_rapor = millis();
+        char aMac[13], oMac[13];
+        macToStr(recv_info->src_addr, aMac);
+        macToStr(gelenEski.orijin_mac, oMac);
+        Serial.printf("D:%s:%s:%d\n", aMac, oMac, gelenEski.rssi);
+        #ifdef OLED_OPSIYONEL
+        ekraniGuncelle();
+        #endif
+    }
+}
+
+void setup() {
+    #if CONFIG_IDF_TARGET_ESP32
+    WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+    #endif
+
+    Serial.begin(115200);
+    delay(500);  // USB CDC'nin oturması için
+
+    #ifdef OLED_OPSIYONEL
+    Wire.begin(OLED_SDA, OLED_SCL);
+    delay(50);
+    i2cTara();  // I2C'de hangi cihazlar var?
+    bool oled_ok = display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+    if (oled_ok) {
+        Serial.println("[OLED] Baslatildi (0x3C)");
+        display.clearDisplay();
+        display.setTextSize(2);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(14, 12);
+        display.print("MERKEZ");
+        display.setTextSize(1);
+        display.setCursor(14, 38);
+        display.print("v2 (C6)");
+        display.display();
+        delay(1500);
+    } else {
+        Serial.println("[OLED] 0x3C basarisiz, 0x3D deneniyor...");
+        oled_ok = display.begin(SSD1306_SWITCHCAPVCC, 0x3D);
+        if (oled_ok) Serial.println("[OLED] Baslatildi (0x3D)");
+        else Serial.println("[OLED] Baslatilamadi! Baglantiyi kontrol et");
+    }
+    #endif
+
+    Serial.println("\n--- MERKEZ v2 (C6) ---");
+
+    WiFi.mode(WIFI_STA);
+    delay(10);
+
+    if (esp_now_init() != ESP_OK) {
+        Serial.println("ESP-NOW basarisiz!");
+        #ifdef OLED_OPSIYONEL
+        display.clearDisplay();
+        display.setTextSize(2);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(10, 10);
+        display.print("HATA!");
+        display.setTextSize(1);
+        display.setCursor(10, 34);
+        display.print("ESP-NOW basarisiz");
+        display.display();
+        #endif
+        hataGoster("ESP-NOW basarisiz!");
+        return;
+    }
+
+    esp_now_peer_info_t peerInfo;
+    memcpy(peerInfo.peer_addr, broadcastAddress, 6);
+    peerInfo.channel = 1;
+    peerInfo.encrypt = false;
+    peerInfo.ifidx = WIFI_IF_STA;
+    esp_now_add_peer(&peerInfo);
+    esp_now_register_recv_cb(OnDataRecv);
+
+    Serial.println("MERKEZ v2 HAZIR");
+    #ifdef OLED_OPSIYONEL
+    ekraniGuncelle();
+    #endif
+}
+
+void loop() {
+    // Seri port komutları
+    if (Serial.available() > 0) {
+        String emir = Serial.readStringUntil('\n');
+        emir.trim();
+
+        if (emir == "START_CALIB") {
+            mevcut_mod = 1;
+            uint8_t komut = CMD_START_CALIB;
+            esp_now_send(broadcastAddress, &komut, sizeof(komut));
+            Serial.println("MOD:KALIBRASYON");
+            #ifdef OLED_OPSIYONEL
+            ekraniGuncelle();
+            #endif
+        } else if (emir == "STOP_CALIB") {
+            mevcut_mod = 2;
+            uint8_t komut = CMD_STOP_CALIB;
+            esp_now_send(broadcastAddress, &komut, sizeof(komut));
+            delay(100);
+            Serial.println("C_END");
+            Serial.println("MOD:TAKIP");
+            #ifdef OLED_OPSIYONEL
+            ekraniGuncelle();
+            #endif
+        } else if (emir == "STATUS") {
+            Serial.printf("DURUM:mod=%d,kask=%d,anchor=%d,uptime=%lu\n",
+                mevcut_mod, bagli_kask_sayisi, bagli_anchor_sayisi, millis() / 1000);
+            #ifdef OLED_OPSIYONEL
+            hataGoster("STATUS sorgu");
+            ekraniGuncelle();
+            #endif
+        } else if (emir == "RESET") {
+            mevcut_mod = 0;
+            bagli_kask_sayisi = 0;
+            bagli_anchor_sayisi = 0;
+            kask_sayisi = 0;
+            memset(kasklar, 0, sizeof(kasklar));
+            Serial.println("MOD:BEKLEME");
+            #ifdef OLED_OPSIYONEL
+            hataGoster("SIFIRLANDI");
+            ekraniGuncelle();
+            #endif
+            #ifdef OLED_OPSIYONEL
+            ekraniGuncelle();
+            #endif
+        }
+    }
+
+    // OLED periyodik güncelleme (1sn)
+    static unsigned long son_oled = 0;
+    if (millis() - son_oled > 1000) {
+        son_oled = millis();
+        #ifdef OLED_OPSIYONEL
+        ekraniGuncelle();
+        #endif
+    }
+
+    // Kask timeout kontrolü (30sn)
+    static unsigned long son_kontrol = 0;
+    if (millis() - son_kontrol > 2000) {
+        son_kontrol = millis();
+        unsigned long now = millis();
+        int aktif = 0;
+        for (int i = 0; i < kask_sayisi; i++) {
+            if (now - kasklar[i].son_guncelleme > 30000) {
+                kasklar[i].aktif = false;
+            }
+            if (kasklar[i].aktif) aktif++;
+        }
+        bagli_kask_sayisi = aktif;
+    }
+}

@@ -1,0 +1,36 @@
+{
+  "sektorler": [
+    {
+      "id": "GIRIS",
+      "ad": "Giriş Holü",
+      "tehlike": "dusuk",
+      "renk": "#16c79a",
+      "aciklama": "Ana giriş bölgesi",
+      "anchor_mac_list": []
+    },
+    {
+      "id": "A_KATI",
+      "ad": "A Katı",
+      "tehlike": "orta",
+      "renk": "#f5a623",
+      "aciklama": "Üretim katı A",
+      "anchor_mac_list": []
+    },
+    {
+      "id": "B_KATI",
+      "ad": "B Katı (Derin)",
+      "tehlike": "yuksek",
+      "renk": "#e94560",
+      "aciklama": "Derin üretim bölgesi",
+      "anchor_mac_list": []
+    }
+  ],
+  "anchorlar": {},
+  "kask_isimleri": {},
+  "anchor_isimleri": {},
+  "ayarlar": {
+    "rssi_esik": -85,
+    "gecis_farki": 5,
+    "zaman_asimi_sn": 30
+  }
+}

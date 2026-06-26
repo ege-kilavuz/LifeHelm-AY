@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+"""
+RTLS Bridge v2 — Python WebSocket Sunucusu
+===========================================
+Görevi:
+  1. Seri port üzerinden ESP32 merkez'den veri al
+  2. RSSI -> mesafe dönüşümü, MDS kalibrasyon, multilateration
+  3. Kalman filtresi ile pozisyon düzeltme
+  4. WebSocket üzerinden Electron UI'a JSON yayını
+  5. Sensör verilerini işleme ve alarm tespiti
+
+Kullanım:
+  python3 rtls_bridge.py                    # Varsayılan port
+  python3 rtls_bridge.py --port /dev/ttyACM0 --ws-port 8765
+  python3 rtls_bridge.py --simulasyon       # Simülasyon modu
+"""
+
+import sys, time, json, threading, argparse, math, queue
+import numpy as np
+from sklearn.manifold import MDS
+import asyncio
+import websockets
+import serial
+from collections import defaultdict
+
+# ═══════════════════════════════════════════════════════
+# YAPILANDIRMA
+# ═══════════════════════════════════════════════════════
+
+parser = argparse.ArgumentParser(description='RTLS Bridge v2')
+parser.add_argument('--port', default='/dev/ttyACM1', help='Seri port')
+parser.add_argument('--baud', type=int, default=115200, help='Baud rate')
+parser.add_argument('--ws-port', type=int, default=8765, help='WebSocket port')
+parser.add_argument('--simulasyon', action='store_true', help='Simülasyon modu')
+parser.add_argument('--katli', type=int, default=0, help='0=2D, 1=3D')
+parser.add_argument('--a', type=float, default=-42, help='RSSI->mesafe A parametresi')
+parser.add_argument('--n', type=float, default=2.2, help='RSSI->mesafe N parametresi')
+args = parser.parse_args()
+
+A, N = args.a, args.n
+KATLI_MOD = args.katli
+HEDEF_PAKET_SAYISI = 20
+
+# ═══════════════════════════════════════════════════════
+# VERİ MODELİ
+# ═══════════════════════════════════════════════════════
+
+# Sabit (anchor) MAC listesi
+sabit_macler = []
+
+# Kalibrasyon matrisi: raw_calib_matrix[araci_mac][orijin_mac] = [rssi, ...]
+raw_calib_matrix = {}
+
+# Anchor pozisyonları (MDS sonrası)
+S_POS = {}
+
+# Canlı RSSI verileri: live_rssi[anchor_mac] = rssi
+live_rssi = {}
+
+# Kask verileri: kasklar[kask_mac] = {
+#   "sicaklik": float, "nem": float, "gaz": int,
+#   "ivme_x/y/z": int, "flags": int, "pil": int,
+#   "rssi": {anchor_mac: rssi}, "pozisyon": [x,y,z],
+#   "en_yakin": str, "en_yakin_rssi": int
+# }
+kasklar = {}
+
+# Kalibrasyon durumu
+state = "WAITING"  # WAITING -> CALIBRATING -> TRACKING
+
+# Mesaj kuyruğu (thread'ler arası)
+ws_kuyruk = queue.Queue()
+log_kuyruk = queue.Queue()
+
+# WebSocket bağlı istemciler
+ws_bagintilar = set()
+
+# ═══════════════════════════════════════════════════════
+# FONKSİYONLAR
+# ═══════════════════════════════════════════════════════
+
+def log(msg):
+    t = time.strftime("%H:%M:%S")
+    print(f"[{t}] {msg}")
+    log_kuyruk.put(("[LOG]", msg))
+
+
+def rssi_to_dist(rssi):
+    """RSSI -> metre"""
+    if rssi <= -100 or rssi == 0:
+        return 999.0
+    return 10 ** ((A - rssi) / (10 * N))
+
+
+def register_sabit(mac):
+    """Yeni sabit node keşfi"""
+    if mac not in sabit_macler:
+        sabit_macler.append(mac)
+        raw_calib_matrix[mac] = {}
+        log(f"[KESIF] Yeni anchor: {mac[-4:]}")
+
+
+def compute_mds_positions():
+    """MDS ile anchor pozisyonlarını hesapla"""
+    global S_POS
+    n = len(sabit_macler)
+    min_cihaz = 3 if KATLI_MOD == 1 else 2
+    if n < min_cihaz:
+        log(f"[HATA] En az {min_cihaz} anchor gerekli ({n} tane var)")
+        return False
+
+    d_matrix = np.zeros((n, n))
+    for i, mac_a in enumerate(sabit_macler):
+        for j, mac_b in enumerate(sabit_macler):
+            if i == j:
+                continue
+            rssi_list = raw_calib_matrix.get(mac_a, {}).get(mac_b, [])
+            if rssi_list:
+                d_matrix[i][j] = rssi_to_dist(np.mean(rssi_list))
+            else:
+                d_matrix[i][j] = 15.0
+
+    d_matrix = (d_matrix + d_matrix.T) / 2.0
+    log(f"[MDS] {'3D' if KATLI_MOD else '2D'} hesaplanıyor...")
+
+    try:
+        n_comp = 3 if KATLI_MOD == 1 else 2
+        mds = MDS(n_components=n_comp, dissimilarity='precomputed',
+                   random_state=42, normalized_stress=False)
+        coords = mds.fit_transform(d_matrix)
+        coords -= coords[0]
+
+        for i, mac in enumerate(sabit_macler):
+            if KATLI_MOD == 1:
+                S_POS[mac] = coords[i]
+            else:
+                S_POS[mac] = np.array([coords[i][0], coords[i][1], 0.0])
+            log(f"  [{mac[-4:]}] X:{S_POS[mac][0]:.2f} Y:{S_POS[mac][1]:.2f} Z:{S_POS[mac][2]:.2f}")
+        return True
+    except Exception as e:
+        log(f"[HATA] MDS: {e}")
+        return False
+
+
+def solve_multilateration(distances):
+    """Çoklu anchor'dan işçi pozisyonu hesapla"""
+    nodes = [n for n in distances.keys() if n in S_POS]
+
+    if len(nodes) < (3 if KATLI_MOD == 1 else 2):
+        return np.array([0.0, 0.0, 0.0])
+
+    A_mat, B_mat = [], []
+    ref_node = nodes[0]
+    x1, y1, z1 = S_POS[ref_node]
+    r1 = distances[ref_node]
+
+    for node in nodes[1:]:
+        xi, yi, zi = S_POS[node]
+        ri = distances[node]
+        if r1 > 500 or ri > 500:
+            continue
+
+        if KATLI_MOD == 1:
+            A_mat.append([2 * (x1 - xi), 2 * (y1 - yi), 2 * (z1 - zi)])
+            B_mat.append(ri**2 - r1**2 - (xi**2 + yi**2 + zi**2) + (x1**2 + y1**2 + z1**2))
+        else:
+            A_mat.append([2 * (x1 - xi), 2 * (y1 - yi)])
+            B_mat.append(ri**2 - r1**2 - (xi**2 + yi**2) + (x1**2 + y1**2))
+
+    if len(A_mat) < (3 if KATLI_MOD == 1 else 2):
+        return np.array([0.0, 0.0, 0.0])
+
+    pos, _, _, _ = np.linalg.lstsq(np.array(A_mat), np.array(B_mat), rcond=None)
+    if KATLI_MOD == 0:
+        return np.array([pos[0], pos[1], 0.0])
+    return pos.flatten()
+
+
+def check_calibration_ready():
+    """Yeterli kalibrasyon verisi toplandı mı?"""
+    if not raw_calib_matrix:
+        return False
+    for mac_a in raw_calib_matrix:
+        for mac_b in raw_calib_matrix[mac_a]:
+            if len(raw_calib_matrix[mac_a][mac_b]) < HEDEF_PAKET_SAYISI:
+                return False
+    return True
+
+
+# ═══════════════════════════════════════════════════════
+# Kalman Filtresi (basit, pozisyon düzeltme)
+# ═══════════════════════════════════════════════════════
+
+class KalmanFilter:
+    """Basit 2D Kalman filtresi — pozisyon stabilizasyonu"""
+    def __init__(self, dt=0.1):
+        self.dt = dt
+        self.x = np.zeros((4, 1))  # [x, y, vx, vy]
+        self.P = np.eye(4) * 100
+        self.F = np.array([
+            [1, 0, dt, 0],
+            [0, 1, 0, dt],
+            [0, 0, 1, 0],
+            [0, 0, 0, 1]
+        ])
+        self.H = np.array([
+            [1, 0, 0, 0],
+            [0, 1, 0, 0]
+        ])
+        self.Q = np.eye(4) * 0.1
+        self.R = np.eye(2) * 5
+        self.initialized = False
+
+    def update(self, z):
+        """z = [x, y] ölçümü"""
+        if z is None or len(z) < 2:
+            return None
+        z = np.array([[z[0]], [z[1]]])
+
+        if not self.initialized:
+            self.x[0:2] = z
+            self.initialized = True
+            return z.flatten()
+
+        # Predict
+        self.x = self.F @ self.x
+        self.P = self.F @ self.P @ self.F.T + self.Q
+
+        # Update
+        y = z - self.H @ self.x
+        S = self.H @ self.P @ self.H.T + self.R
+        K = self.P @ self.H.T @ np.linalg.inv(S)
+        self.x = self.x + K @ y
+        self.P = (np.eye(4) - K @ self.H) @ self.P
+
+        return self.x[0:2].flatten()
+
+
+# Kask bazlı Kalman filtreleri
+kf_filtreler = {}
+
+
+def get_kalman(kask_mac):
+    if kask_mac not in kf_filtreler:
+        kf_filtreler[kask_mac] = KalmanFilter(dt=0.1)
+    return kf_filtreler[kask_mac]
+
+
+# ═══════════════════════════════════════════════════════
+# SERİ PORT OKUYUCU (ayrı thread)
+# ═══════════════════════════════════════════════════════
+
+def parse_line(line, sim_mode=False):
+    """Seri port satırını parse et"""
+    global state, live_rssi
+
+    if line.startswith("NEW_NODE:"):
+        mac = line.split(":")[1]
+        register_sabit(mac)
+
+    elif line.startswith("C:"):
+        # C:araciMAC:orijinMAC:rssi — kalibrasyon
+        parts = line.split(":")
+        if len(parts) == 4:
+            araci, orijin, rssi_str = parts[1], parts[2], parts[3]
+            try:
+                rssi = int(rssi_str)
+            except ValueError:
+                return
+            register_sabit(araci)
+            register_sabit(orijin)
+            if orijin not in raw_calib_matrix[araci]:
+                raw_calib_matrix[araci][orijin] = []
+            raw_calib_matrix[araci][orijin].append(rssi)
+
+            if check_calibration_ready():
+                log("[KALİBRASYON] Yeterli veri toplandı!")
+
+    elif line.startswith("D:"):
+        # D:anchorMAC:kaskMAC:anchorRSSI:kaskRSSI:sicaklik:nem:gaz:ivmeX:ivmeY:ivmeZ:flags:pil
+        # veya eski: D:anchorMAC:kaskMAC:rssi
+        parts = line.split(":")
+        if len(parts) < 4:
+            return
+
+        a_mac, k_mac = parts[1], parts[2]
+
+        # Anchor'ı kaydet
+        if a_mac not in S_POS and a_mac not in sabit_macler:
+            register_sabit(a_mac)
+
+        # Kask verisi
+        if k_mac not in kasklar:
+            kasklar[k_mac] = {
+                "sicaklik": None, "nem": None, "gaz": None,
+                "ivme_x": 0, "ivme_y": 0, "ivme_z": 0,
+                "flags": 0, "pil": None,
+                "rssi": {}, "pozisyon": None,
+                "en_yakin": "", "en_yakin_rssi": -100,
+                "son_guncelleme": time.time()
+            }
+
+        k = kasklar[k_mac]
+        k["son_guncelleme"] = time.time()
+
+        if len(parts) >= 13:
+            # Yeni format — sensör verileri var
+            a_rssi = int(parts[3])
+            k["rssi"][a_mac] = a_rssi
+            k["kask_rssi"] = int(parts[4])
+            k["sicaklik"] = float(parts[5]) if parts[5] else None
+            k["nem"] = float(parts[6]) if parts[6] else None
+            k["gaz"] = int(parts[7]) if parts[7] else None
+            k["ivme_x"] = int(parts[8])
+            k["ivme_y"] = int(parts[9])
+            k["ivme_z"] = int(parts[10])
+            k["flags"] = int(parts[11])
+            k["pil"] = int(parts[12]) if parts[12] else None
+
+            # Live RSSI (pozisyon için)
+            live_rssi[a_mac] = a_rssi
+
+            # En yakın anchor'u bul
+            en = max(k["rssi"], key=lambda m: k["rssi"][m])
+            k["en_yakin"] = en
+            k["en_yakin_rssi"] = k["rssi"][en]
+
+            # Alarm tespiti
+            if k["flags"] > 0:
+                flag_isim = []
+                if k["flags"] & 1: flag_isim.append("ACIL BUTON")
+                if k["flags"] & 2: flag_isim.append("DUSME")
+                if k["flags"] & 4: flag_isim.append("GAZ ALARMI")
+                if k["flags"] & 8: flag_isim.append("SICAKLIK ALARMI")
+                log(f"[ALARM] {k_mac[-4:]}: {', '.join(flag_isim)}")
+
+        else:
+            # Eski format — sadece RSSI
+            try:
+                rssi = int(parts[3])
+            except ValueError:
+                return
+            k["rssi"][a_mac] = rssi
+            live_rssi[a_mac] = rssi
+            en = max(k["rssi"], key=lambda m: k["rssi"][m])
+            k["en_yakin"] = en
+            k["en_yakin_rssi"] = k["rssi"][en]
+
+        # Pozisyon hesapla (eğer anchor pozisyonları varsa)
+        if S_POS and len(k["rssi"]) >= 2:
+            dists = {}
+            for a_m, rssi_val in k["rssi"].items():
+                if a_m in S_POS:
+                    dists[a_m] = rssi_to_dist(rssi_val)
+            if len(dists) >= 2:
+                raw_pos = solve_multilateration(dists)
+                # Kalman filtresi
+                kf = get_kalman(k_mac)
+                filtered_pos = kf.update([raw_pos[0], raw_pos[1]])
+                if filtered_pos is not None:
+                    k["pozisyon"] = filtered_pos.tolist() if hasattr(filtered_pos, 'tolist') else list(filtered_pos)
+
+    elif line.startswith("ALARM:"):
+        log(f"[ALARM] {line[6:]}")
+
+    elif line.startswith("MOD:"):
+        log(f"[MOD] {line[4:]}")
+
+
+def serial_reader():
+    """Seri port dinleyici thread"""
+    global ser, state
+
+    if args.simulasyon:
+        simulasyon_calistir()
+        return
+
+    try:
+        ser = serial.Serial(args.port, args.baud, timeout=0.5)
+        log(f"[SİSTEM] {args.port} açıldı ({args.baud} bps)")
+    except Exception as e:
+        log(f"[HATA] Seri port: {e}")
+        return
+
+    while True:
+        try:
+            line = ser.readline().decode('utf-8', errors='ignore').strip()
+            if line:
+                parse_line(line)
+        except:
+            log("[HATA] Seri port okuma hatası")
+            break
+
+    try:
+        ser.close()
+    except:
+        pass
+
+
+def simulasyon_calistir():
+    """Simülasyon modu — gerçek donanım yokken test için"""
+    global state
+
+    log("[SİMÜLASYON] Başlatılıyor...")
+    state = "TRACKING"
+
+    fake_macs = ["MAC_A100", "MAC_B200", "MAC_C300", "MAC_D400", "MAC_E500"]
+    for m in fake_macs:
+        register_sabit(m)
+        # Fake pozisyon
+        import random
+        S_POS[m] = np.array([random.uniform(-5, 5), random.uniform(-5, 5), 0.0])
+
+    log("[SİMÜLASYON] 4 anchor + 2 kask simüle ediliyor...")
+    t = 0
+    while True:
+        # 2 kask simüle et
+        for kask_idx, kask_mac in enumerate(["KASK_AA01", "KASK_BB02"]):
+            hx = 2 + 4 * math.sin(t + kask_idx * 2)
+            hy = 1 + 3 * math.cos(t * 1.3 + kask_idx * 2)
+            hz = 2.5 * math.sin(t / 2) if KATLI_MOD == 1 else 0.0
+
+            # Her anchor için RSSI hesapla
+            for mac, pos in S_POS.items():
+                d = math.sqrt((hx - pos[0])**2 + (hy - pos[1])**2 + (hz - pos[2])**2)
+                rssi = int(A - 10 * N * math.log10(max(0.1, d)) + np.random.normal(0, 0.5))
+                sim_line = f"D:{mac}:{kask_mac}:{rssi}:{-50}:25.3:45:{random.randint(200,1000)}:{random.randint(-1000,1000)}:{random.randint(-1000,1000)}:{random.randint(-1000,1000)}:0:100"
+                parse_line(sim_line)
+
+        t += 0.05
+        time.sleep(0.1)
+
+
+# ═══════════════════════════════════════════════════════
+# WebSocket SUNUCU
+# ═══════════════════════════════════════════════════════
+
+def get_status_json():
+    """Mevcut durum JSON'u oluştur"""
+    now = time.time()
+    isciler = []
+    for mac, k in kasklar.items():
+        sn = now - k["son_guncelleme"]
+        isciler.append({
+            "mac": mac,
+            "ad": mac[-4:],
+            "bolge": k.get("en_yakin", "")[-4:] if k.get("en_yakin") else "?",
+            "rssi": k.get("en_yakin_rssi", 0),
+            "anlik": sn < 10,
+            "son": int(sn),
+            "pozisyon": k.get("pozisyon"),
+            "sicaklik": k.get("sicaklik"),
+            "nem": k.get("nem"),
+            "gaz": k.get("gaz"),
+            "ivme_x": k.get("ivme_x"),
+            "ivme_y": k.get("ivme_y"),
+            "ivme_z": k.get("ivme_z"),
+            "flags": k.get("flags", 0),
+            "pil": k.get("pil"),
+            "en_yakin_anchor": k.get("en_yakin", ""),
+        })
+
+    anchorlar = []
+    for mac in sabit_macler:
+        pos = S_POS.get(mac)
+        if pos is not None:
+            anchorlar.append({
+                "mac": mac,
+                "ad": mac[-4:],
+                "pozisyon": pos.tolist() if hasattr(pos, 'tolist') else list(pos),
+                "aktif": True
+            })
+
+    return {
+        "durum": "TAKIP" if state == "TRACKING" else ("KALIBRASYON" if state == "CALIBRATING" else "BEKLEMEDE"),
+        "isciler": isciler,
+        "anchorlar": anchorlar,
+        "zaman": time.time()
+    }
+
+
+async def ws_handler(websocket, path=None):
+    """WebSocket istemci bağlantısı"""
+    ws_bagintilar.add(websocket)
+    log(f"[WS] İstemci bağlandı ({len(ws_bagintilar)} toplam)")
+
+    try:
+        # Hoş geldin mesajı
+        await websocket.send(json.dumps({"tip": "merhaba", "mesaj": "RTLS Bridge v2"}))
+
+        async for message in websocket:
+            try:
+                data = json.loads(message)
+                # İstemci komutları
+                if data.get("komut") == "kalibre":
+                    log("[WS] Kalibrasyon komutu alındı")
+                    global state
+                    state = "CALIBRATING"
+                elif data.get("komut") == "durum":
+                    await websocket.send(json.dumps(get_status_json()))
+            except json.JSONDecodeError:
+                pass
+    except websockets.exceptions.ConnectionClosed:
+        pass
+    finally:
+        ws_bagintilar.discard(websocket)
+        log(f"[WS] İstemci ayrıldı ({len(ws_bagintilar)} kaldı)")
+
+
+async def ws_yayinci():
+    """Periyodik olarak tüm WebSocket istemcilere durum JSON'u gönder"""
+    while True:
+        if ws_bagintilar:
+            try:
+                data = json.dumps(get_status_json())
+                # Paralel gönder (başarısız bağlantıları temizle)
+                await asyncio.gather(
+                    *(ws.send(data) for ws in ws_bagintilar.copy()),
+                    return_exceptions=True
+                )
+            except Exception as e:
+                log(f"[WS] Yayın hatası: {e}")
+        await asyncio.sleep(1)
+
+
+async def ws_log_yayinci():
+    """Log mesajlarını WebSocket üzerinden yayınla"""
+    while True:
+        try:
+            while True:
+                tip, msg = log_kuyruk.get_nowait()
+                if ws_bagintilar:
+                    data = json.dumps({"tip": "log", "mesaj": msg})
+                    await asyncio.gather(
+                        *(ws.send(data) for ws in ws_bagintilar.copy()),
+                        return_exceptions=True
+                    )
+        except queue.Empty:
+            pass
+        await asyncio.sleep(0.1)
+
+
+async def ws_main():
+    """WebSocket sunucusunu başlat"""
+    log(f"[WS] Sunucu başlatılıyor: ws://0.0.0.0:{args.ws_port}")
+    async with websockets.serve(ws_handler, "0.0.0.0", args.ws_port):
+        # Yayıncı görevlerini başlat
+        await asyncio.gather(
+            ws_yayinci(),
+            ws_log_yayinci()
+        )
+
+
+# ═══════════════════════════════════════════════════════
+# ANA
+# ═══════════════════════════════════════════════════════
+
+if __name__ == "__main__":
+    log(f"RTLS Bridge v2 başlatılıyor...")
+    log(f"  Port: {args.port} @ {args.baud} bps")
+    log(f"  WebSocket: {args.ws_port}")
+    log(f"  Mod: {'SİMÜLASYON' if args.simulasyon else 'GERÇEK'}")
+
+    # Seri port thread'ini başlat
+    thread = threading.Thread(target=serial_reader, daemon=True)
+    thread.start()
+
+    # Ana event loop
+    try:
+        asyncio.run(ws_main())
+    except KeyboardInterrupt:
+        log("\n[KAPATILIYOR]")

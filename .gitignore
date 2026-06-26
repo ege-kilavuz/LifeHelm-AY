@@ -1,0 +1,9 @@
+*.pyc
+*__pycache__/
+*.AppImage
+*/linux-unpacked/*
+*/locales/*
+*.bak*
+*.bak2
+*.pyedek
+.env

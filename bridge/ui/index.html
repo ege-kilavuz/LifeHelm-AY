@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>RTLS Maden Takip</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:system-ui,sans-serif;background:#0a0e17;color:#e0e0e0;padding:16px;max-width:700px;margin:auto}
+h2{color:#16c79a;font-size:15px;margin:14px 0 8px}
+.st{color:#6b7280;font-size:11px}.sg{display:flex;gap:6px;flex-wrap:wrap}
+.sg>div{flex:1;min-width:80px;padding:10px;border-radius:6px;text-align:center;font-size:11px}
+.sg>div b{display:block;font-size:20px;margin:2px 0}
+.wl{list-style:none;padding:0}
+.wl li{padding:7px 10px;margin:3px 0;background:#111827;border-radius:4px;font-size:12px;display:flex;justify-content:space-between;align-items:center}
+.hd{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;border-bottom:1px solid #1f2937;padding-bottom:8px}
+.nv{display:flex;gap:6px;margin-bottom:8px}
+.nv button{background:#1f2937;color:#e0e0e0;border:1px solid #374151;padding:6px 12px;border-radius:4px;font-size:11px;cursor:pointer}
+.nv button.ak{background:#16c79a;color:#000;border:none}.nv button:hover{opacity:.8}
+.bi{background:#e94560!important;color:#fff!important;}
+.sl{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}
+.sl button{padding:3px 8px;border-radius:3px;border:none;font-size:10px;cursor:pointer}
+#ml{position:fixed;bottom:0;right:0;width:300px;max-height:250px;overflow-y:auto;background:#111827ee;font-size:10px;padding:6px;margin:8px;border-radius:4px;display:none;z-index:9}
+.pn{display:none}
+</style>
+</head>
+<body>
+
+<div class="hd">
+<h2>&#x26d4; RTLS Maden</h2>
+<div><span class="st" id="st">-</span> <button class="nv" id="lb" onclick="lg()" style="padding:2px 8px;font-size:10px">&#x1f4dc;</button></div>
+</div>
+
+<div class="nav">
+<button class="ak" onclick="gs('izleme')" id="ti">&#x1f50d; &#x0130;zleme</button>
+<button onclick="gs('anchor')" id="ta">&#x1f4e1; Anchorlar</button>
+<button onclick="gs('sektor')" id="ts">&#x1f3ed; Sekt&#xF6;rler</button>
+<button onclick="gs('ayar')" id="tay">&#x2699; Ayarlar</button>
+</div>
+
+<!-- İZLEME PANELİ -->
+<div id="p_izleme" class="pn">
+<div class="sg" id="sg"></div>
+<h2>&#x1f9e4; &#x130;s&#x307;ciler</h2>
+<ul class="wl" id="wl"></ul>
+<h2>&#x26a0; Alarm</h2>
+<ul class="wl" id="alarml"></ul>
+<div style="margin-top:6px;text-align:center" class="st" id="ts"></div>
+</div>
+
+<!-- ANCHOR PANELİ -->
+<div id="p_anchor" class="pn">
+<h2>&#x1f4e1; Anchorlar <span class="st" id="ak_say">0</span></h2>
+<input id="ak_ara" placeholder="MAC veya isim ara..." style="width:100%;background:#1f2937;border:1px solid #374151;color:#e0e0e0;padding:6px 8px;border-radius:4px;font-size:12px;margin-bottom:6px">
+<ul class="wl" id="ak_liste"></ul>
+</div>
+
+<!-- SEKTÖR PANELİ -->
+<div id="p_sektor" class="pn">
+<h2>&#x1f3ed; Sekt&#xF6;rler <span class="st" id="sk_say">0</span></h2>
+<button class="nv ak" onclick="sy()" style="font-size:11px;padding:4px 10px">+ Yeni Sekt&#xF6;r</button>
+<ul class="wl" id="sk_liste"></ul>
+</div>
+
+<!-- AYAR PANELİ -->
+<div id="p_ayar" class="pn">
+<h2>&#x2699; Ayarlar</h2>
+<div style="margin:6px 0">
+<label class="st">RSSI E&#x15F;ik:</label>
+<input type="number" id="ay_rssi" value="-85" style="width:80px;background:#1f2937;border:1px solid #374151;color:#e0e0e0;padding:4px;border-radius:3px;font-size:12px;margin-left:6px">
+<label class="st" style="margin-left:10px">Ge&#xE7;i&#x15F; Fark&#x131; (dBm):</label>
+<input type="number" id="ay_gecis" value="5" style="width:60px;background:#1f2937;border:1px solid #374151;color:#e0e0e0;padding:4px;border-radius:3px;font-size:12px;margin-left:6px">
+<button class="nv ak" onclick="ag()" style="font-size:10px;padding:3px 8px;margin-left:6px">Kaydet</button>
+</div>
+<div style="margin-top:12px;border-top:1px solid #1f2937;padding-top:10px">
+<h2>&#x2699; Kontrol</h2>
+<div class="sl">
+<button class="nv ak" onclick="kb()" style="font-size:11px;padding:5px 12px">&#x1f9ec; Kalibrasyon Ba&#x15F;lat</button>
+<button class="nv" onclick="kk()" style="font-size:11px;padding:5px 12px">&#x2705; Kalibrasyon Bitir</button>
+<button class="nv bi" onclick="sr()" style="font-size:11px;padding:5px 12px">&#x1f504; Sistemi S&#x131;f&#x131;rla</button>
+</div>
+</div>
+<div style="margin-top:12px">
+<label class="st">Ba&#x11F;lant&#x131;:</label>
+<span class="st" id="ay_bag"></span>
+</div>
+</div>
+
+<!-- LOG -->
+<div id="ml"></div>
+
+<!-- SEKTÖR EKLE/MODAL -->
+<div id="sk_modal" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:#0a0e17ee;z-index:99;padding:30px">
+<h2 id="sk_mb">Yeni Sekt&#xF6;r</h2>
+<input id="sk_mid" placeholder="Sekt&#xF6;r ID (ornek: D_KATI)" style="display:block;width:100%;background:#1f2937;border:1px solid #374151;color:#e0e0e0;padding:8px;margin:8px 0;border-radius:4px">
+<input id="sk_mad" placeholder="Sekt&#xF6;r ad&#x131;" style="display:block;width:100%;background:#1f2937;border:1px solid #374151;color:#e0e0e0;padding:8px;margin:8px 0;border-radius:4px">
+<select id="sk_mt" style="display:block;width:100%;background:#1f2937;border:1px solid #374151;color:#e0e0e0;padding:8px;margin:8px 0;border-radius:4px">
+<option value="dusuk">D&#xFC;&#x15F;&#xFC;k Tehlike</option>
+<option value="orta" selected>Orta Tehlike</option>
+<option value="yuksek">Y&#xFC;ksek Tehlike</option>
+<option value="kritik">Kritik</option>
+</select>
+<input id="sk_mr" type="color" value="#16c79a" style="display:block;width:60px;height:30px;margin:8px 0;border:none;border-radius:4px;cursor:pointer">
+<button class="nv ak" onclick="sk_kaydet()" style="margin-right:6px">Kaydet</button>
+<button class="nv bi" onclick="kapat()">&#x130;ptal</button>
+</div>
+
+<script>
+// === STATE ===
+let WS_URL = "ws://"+location.host+"/ws";
+let ws, lc=[], sl=false, bekleyen=new Map(), sk_duzenleme=null;
+
+// === NAV ===
+function gs(s){document.querySelectorAll(".pn").forEach(p=>p.style.display="none");document.querySelectorAll(".nav button").forEach(b=>b.classList.remove("ak"));["izleme","anchor","sektor","ayar"].forEach(x=>{let e=document.getElementById("p_"+x);if(x==s)e.style.display="block";});let t=document.getElementById("t"+s[0]);if(t)t.classList.add("ak")}
+gs("izleme");
+
+// === WEBSOCKET ===
+function bg(){ws=new WebSocket(WS_URL)
+ws.onmessage=function(e){const d=JSON.parse(e.data)
+if(d.tip==="merhaba"){document.getElementById("ay_bag").textContent="Baglandi v"+d.versiyon+(d.simulasyon?" (SIM)":"")}
+else if(d.tip==="log"){lc.push(d);if(lc.length>100)lc.shift();glog()}
+else{g(d)}}
+ws.onclose=function(){document.getElementById("ay_bag").textContent="Baglanti koptu";setTimeout(bg,3000)}}
+bg();
+setInterval(function(){if(ws&&ws.readyState===1)ws.send(JSON.stringify({komut:"durum"}))},2000)
+
+// === RENDER ===
+function g(d){
+document.getElementById("st").textContent=d.durum||"?";
+// Sektor ozet
+let h="";for(const[sid,sv]of Object.entries(d.sektor_ozet||{})){
+h+='<div style="background:'+(sv.tehlike==='yuksek'||sv.tehlike==='kritik'?'#e9456022':'#16c79a22')+';border:1px solid '+(sv.renk||'#888')+'"><b>'+sv.ad+'</b><span style="font-size:20px;font-weight:700">'+sv.isci_sayisi+'</span><span class="st">'+sv.tehlike+'</span></div>'}
+document.getElementById("sg").innerHTML=h||'<div class="st">Sektor yok</div>'
+// Isciler
+h="";for(const i of(d.isciler||[])){
+let a=i.flags>0?'bi':(i.anlik!==false?'#16c79a':'#6b7280')
+h+='<li style="border-left:3px solid '+a+'"><span><b>'+i.ad+'</b> <span class="st">&#x2192; '+i.sektor+'</span>'+(i.pil?' <span class="st">&#x26a1;'+i.pil+'%</span>':'')+(i.flags>0?' <span class="st">&#x1f6a8; ALARM</span>':'')+'</span><span class="st">'+(i.anlik!==false?'CANLI':i.son_sn+'sn')+'</span></li>'}
+document.getElementById("wl").innerHTML=h||'<li class="st">Isci yok</li>'
+// Alarm
+h="";for(const i of(d.isciler||[])){
+if(!i.flags)continue;let ai={1:"ACIL BUTON",2:"DUSME",4:"GAZ",8:"SICAKLIK"}
+h+='<li style="border-left-color:#e94560"><span><b>'+i.ad+'</b> <span class="st">'+ai[i.flags]||i.flags+'</span></span><span class="st">'+i.sektor+'</span></li>'}
+document.getElementById("alarml").innerHTML=h||'<li class="st">Aktif alarm yok</li>'
+// Anchor
+let sq=document.getElementById("ak_ara").value.toLowerCase()
+h="";let bs=0
+for(const a of(d.anchorlar||[])){const nm=a.ad.toLowerCase(),mc=a.mac.toLowerCase()
+if(sq&&!nm.includes(sq)&&!mc.includes(sq))continue;bs++
+h+='<li style="border-left-color:'+(a.sektor&&a.sektor!="BILINMIYOR"?'#16c79a':'#f5a623')+'"><div><b>'+a.ad+'</b> <span class="st">'+a.mac.slice(-4)+'</span> <span class="st">'+(a.sektor&&a.sektor!="BILINMIYOR"?'['+a.sektor+']':'<b style="color:#f5a623">SEKTORSUZ</b>')+'</span></div><div class="sl">'+
+(a.sektor&&a.sektor!="BILINMIYOR"
+?'<button class="nv bi" onclick="as(\''+a.mac+'\')" style="font-size:9px;padding:2px 6px">Sil</button>'
+:'<button class="nv ak" onclick="as_at(\''+a.mac+'\',\''+a.ad+'\')" style="font-size:9px;padding:2px 6px">Sektor Ata</button>')+
+'<button class="nv" onclick="ai(\''+a.mac+'\',\''+a.ad+'\')" style="font-size:9px;padding:2px 6px">&#x1f589;</button></div></li>'}
+document.getElementById("ak_liste").innerHTML=h||'<li class="st">Anchor yok</li>'
+document.getElementById("ak_say").textContent=bs
+// Sektorler
+h="";for(const s of(d.sektorler?Object.values(d.sektorler):[])){
+h+='<li style="border-left:3px solid '+(s.renk||'#888')+'"><div><b>'+s.ad+'</b> <span class="st">'+s.id+'</span> <span class="st">'+s.tehlike+'</span></div><div class="sl">'+
+'<button class="nv" onclick="sd(\''+s.id+'\',\''+(s.ad||'')+'\',\''+(s.tehlike||'')+'\',\''+(s.renk||'#888')+'\')" style="font-size:9px;padding:2px 6px">Duzenle</button>'+
+'<button class="nv bi" onclick="ss(\''+s.id+'\')" style="font-size:9px;padding:2px 6px">Sil</button></div></li>'}
+document.getElementById("sk_liste").innerHTML=h||'<li class="st">Sektor yok</li>'
+document.getElementById("sk_say").textContent=d.sektorler?Object.keys(d.sektorler).length:0
+// Zaman
+document.getElementById("ts").textContent=new Date().toLocaleTimeString("tr-TR")}
+
+// === LOG ===
+function glog(){const ml=document.getElementById("ml")
+ml.innerHTML=lc.slice(-30).map(l=>'<div style="color:'+(l.seviye==='ALARM'?'#e94560':l.seviye==='HATA'?'#f5a623':'#888')+'">['+l.zaman+'] ['+l.seviye+'] '+l.mesaj+'</div>').join("")}
+function lg(){sl=!sl;document.getElementById("ml").style.display=sl?"block":"none";document.getElementById("lb").textContent=sl?"&#x2716;":"&#x1f4dc;"}
+
+// === ANCHOR ISLEMLERI ===
+function ai(mac,ad){const a=prompt("Yeni isim ("+mac.slice(-4)+"):",ad);if(a&&a.trim()){ws.send(JSON.stringify({komut:"isim_degistir",tip:"anchor",mac:mac,yeni_ad:a.trim()}))}}
+function as(mac){if(confirm(mac.slice(-4)+" anchorunu sil?")){fetch("/api/anchorlar/"+encodeURIComponent(mac),{method:"DELETE"}).then(r=>r.json()).then(d=>{if(!d.basarili)alert("Hata")}).catch(e=>alert("Hata: "+e))}}
+function as_at(mac,ad){const a=prompt("MAC: "+mac.slice(-4)+"\nSektor ID girin (ornek: GIRIS, A_KATI):");if(a&&a.trim()){fetch("/api/anchorlar/"+encodeURIComponent(mac),{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({sektor:a.trim()})}).then(r=>r.json()).catch(e=>alert("Hata: "+e))}}
+
+// === SEKTOR ISLEMLERI ===
+function sy(){sk_duzenleme=null;document.getElementById("sk_mb").textContent="Yeni Sektor";document.getElementById("sk_mid").value="";document.getElementById("sk_mid").disabled=false;document.getElementById("sk_mad").value="";document.getElementById("sk_mt").value="orta";document.getElementById("sk_mr").value="#16c79a";document.getElementById("sk_modal").style.display="block"}
+function sd(id,ad,teh,rn){sk_duzenleme=id;document.getElementById("sk_mb").textContent="Sektor Duzenle: "+id;document.getElementById("sk_mid").value=id;document.getElementById("sk_mid").disabled=true;document.getElementById("sk_mad").value=ad;document.getElementById("sk_mt").value=teh;document.getElementById("sk_mr").value=rn;document.getElementById("sk_modal").style.display="block"}
+function ss(id){if(confirm(id+" sektorunu sil?")){fetch("/api/sektorler/"+encodeURIComponent(id),{method:"DELETE"}).then(r=>r.json()).then(d=>{if(!d.basarili)alert("Hata")}).catch(e=>alert("Hata: "+e))}}
+function sk_kaydet(){const id=document.getElementById("sk_mid").value.trim()
+if(!id)return alert("Sektor ID gerekli")
+const ad=document.getElementById("sk_mad").value.trim()||id
+const th=document.getElementById("sk_mt").value
+const rn=document.getElementById("sk_mr").value
+if(sk_duzenleme){fetch("/api/sektorler/"+encodeURIComponent(sk_duzenleme),{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({ad:ad,tehlike:th,renk:rn})}).then(()=>kapat()).catch(e=>alert("Hata: "+e))}
+else{fetch("/api/sektorler",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:id,ad:ad,tehlike:th,renk:rn})}).then(()=>kapat()).catch(e=>alert("Hata: "+e))}}
+function kapat(){document.getElementById("sk_modal").style.display="none"}
+
+// === AYARLAR ===
+function ag(){fetch("/api/ayarlar",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({rssi_esik:parseInt(document.getElementById("ay_rssi").value),gecis_farki:parseInt(document.getElementById("ay_gecis").value)})}).then(r=>r.json()).then(d=>{alert(d.basarili?"Kaydedildi":"Hata")}).catch(e=>alert("Hata: "+e))}
+function kb(){fetch("/api/kalibrasyon/baslat",{method:"POST"}).then(r=>r.json()).then(d=>{alert(d.basarili?"Kalibrasyon baslatildi":"Hata: "+d.mesaj)}).catch(e=>alert("Hata: "+e))}
+function kk(){fetch("/api/kalibrasyon/bitir",{method:"POST"}).then(r=>r.json()).then(d=>{alert(d.basarili?"Kalibrasyon bitti":"Hata: "+d.mesaj)}).catch(e=>alert("Hata: "+e))}
+function sr(){if(confirm("Sistemi sifirla? Tum kask ve anchor kayitlari temizlenecek.")){fetch("/api/sifirla",{method:"POST"}).then(r=>r.json()).then(d=>{alert(d.basarili?"Sistem sifirlandi":"Hata: "+d.mesaj)}).catch(e=>alert("Hata: "+e))}}
+
+document.getElementById("ak_ara").addEventListener("input",function(){if(ws&&ws.readyState===1)ws.send(JSON.stringify({komut:"durum"}))})
+</script>
+</body>
+</html>

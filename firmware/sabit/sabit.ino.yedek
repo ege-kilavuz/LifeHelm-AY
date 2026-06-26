@@ -1,0 +1,206 @@
+/*
+ * ESP32-C3 SABIT v2 — Maden Anchor / Röle
+ *
+ * ESP32-C3 için optimize edildi. OLED opsiyonel.
+ *
+ * Görevi:
+ *   - Kalibrasyon: 600ms'de bir ping (tur=1), diğer sabitlerin ping'ini raporla
+ *   - Takip: Kaskın genişletilmiş paketini al, anchor RSSI + MAC ekleyip
+ *     rapor paketi (tur=3) olarak merkeze forward et
+ *   - Loop önleme: tur=3 paketler asla forward edilmez
+ */
+
+#include <esp_now.h>
+#include <WiFi.h>
+
+// ── Opsiyonel OLED ──
+// #define OLED_OPSIYONEL
+#ifdef OLED_OPSIYONEL
+  #include <Wire.h>
+  #include <Adafruit_GFX.h>
+  #include <Adafruit_SSD1306.h>
+  #define SCREEN_WIDTH 128
+  #define SCREEN_HEIGHT 64
+  #define OLED_SDA 8
+  #define OLED_SCL 9
+  #define OLED_RESET -1
+  Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+#endif
+
+// ── Brownout ──
+#if !CONFIG_IDF_TARGET_ESP32C3
+  #include "soc/soc.h"
+  #include "soc/rtc_cntl_reg.h"
+#endif
+
+#define CMD_START_CALIB 1
+#define CMD_STOP_CALIB  2
+
+int sistem_modu = 0; // 0=bekleme, 1=kalibrasyon, 2=takip
+
+uint8_t kendiMac[6];
+uint8_t broadcastAddress[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+unsigned long last_ping = 0;
+
+// ── ESKİ 8-byte binary paket (geride uyumluluk) ──
+typedef struct {
+    uint8_t paket_turu;
+    uint8_t orijin_mac[6];
+    int8_t  rssi;
+} __attribute__((packed)) eski_paket_t;
+
+// ── YENİ kask paketi (kask.ino v2'den, ≈30 byte) ──
+typedef struct {
+    uint8_t  paket_turu;
+    uint8_t  kask_mac[6];
+    int8_t   kask_rssi;
+    float    sicaklik;
+    float    nem;
+    uint16_t gaz_seviye;
+    int16_t  ivme_x, ivme_y, ivme_z;
+    uint8_t  durum_flags;
+    uint8_t  pil_seviye;
+} __attribute__((packed)) yeni_kask_paket_t;
+
+// ── YENİ rapor paketi (anchor → merkez, ≈37 byte) ──
+typedef struct {
+    uint8_t  paket_turu;     // 3
+    uint8_t  anchor_mac[6];
+    int8_t   anchor_rssi;
+    uint8_t  kask_mac[6];
+    int8_t   kask_rssi;
+    float    sicaklik;
+    float    nem;
+    uint16_t gaz_seviye;
+    int16_t  ivme_x, ivme_y, ivme_z;
+    uint8_t  durum_flags;
+    uint8_t  pil_seviye;
+} __attribute__((packed)) rapor_paket_t;
+
+
+void macToStr(const uint8_t *mac, char *out) {
+    sprintf(out, "%02X%02X%02X%02X%02X%02X",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+void OnDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingData, int len) {
+    int rssi = recv_info->rx_ctrl->rssi;
+
+    // ── Komut (tek byte) ──
+    if (len == sizeof(uint8_t)) {
+        uint8_t komut = incomingData[0];
+        if (komut == CMD_START_CALIB) { sistem_modu = 1; Serial.println("MOD:1"); }
+        else if (komut == CMD_STOP_CALIB) { sistem_modu = 2; Serial.println("MOD:2"); }
+        return;
+    }
+
+    // Rapor paketlerini asla forward etme
+    if (incomingData[0] == 3) return;
+
+    // ── Kalibrasyon ping (tur=1) ──
+    if (sistem_modu == 1 && incomingData[0] == 1) {
+        if (len < sizeof(eski_paket_t)) return;
+        eski_paket_t gelen;
+        memcpy(&gelen, incomingData, sizeof(eski_paket_t));
+        eski_paket_t rapor;
+        rapor.paket_turu = 3;
+        memcpy(rapor.orijin_mac, recv_info->src_addr, 6);
+        rapor.rssi = (int8_t)rssi;
+        esp_now_send(broadcastAddress, (uint8_t *)&rapor, sizeof(rapor));
+        return;
+    }
+
+    // ── Takip: kask sinyali (tur=2) ──
+    if (sistem_modu == 2 && incomingData[0] == 2) {
+        rapor_paket_t rapor;
+        memset(&rapor, 0, sizeof(rapor));
+        rapor.paket_turu = 3;
+        memcpy(rapor.anchor_mac, kendiMac, 6);
+        rapor.anchor_rssi = (int8_t)rssi;
+
+        if (len >= (int)sizeof(yeni_kask_paket_t)) {
+            // YENİ FORMAT — sensör verileri var
+            yeni_kask_paket_t gelen;
+            memcpy(&gelen, incomingData, sizeof(gelen));
+            memcpy(rapor.kask_mac, gelen.kask_mac, 6);
+            rapor.kask_rssi = gelen.kask_rssi;
+            rapor.sicaklik = gelen.sicaklik;
+            rapor.nem = gelen.nem;
+            rapor.gaz_seviye = gelen.gaz_seviye;
+            rapor.ivme_x = gelen.ivme_x;
+            rapor.ivme_y = gelen.ivme_y;
+            rapor.ivme_z = gelen.ivme_z;
+            rapor.durum_flags = gelen.durum_flags;
+            rapor.pil_seviye = gelen.pil_seviye;
+        } else if (len >= (int)sizeof(eski_paket_t)) {
+            // ESKİ FORMAT — sadece MAC+RSSI
+            eski_paket_t gelen;
+            memcpy(&gelen, incomingData, sizeof(gelen));
+            memcpy(rapor.kask_mac, gelen.orijin_mac, 6);
+            rapor.kask_rssi = gelen.rssi;
+        } else {
+            return;
+        }
+
+        esp_now_send(broadcastAddress, (uint8_t *)&rapor, sizeof(rapor));
+        return;
+    }
+}
+
+void setup() {
+    #if !CONFIG_IDF_TARGET_ESP32C3
+    WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+    #endif
+
+    Serial.begin(115200);
+    Serial.println("\n--- SABIT v2 (C3) ---");
+
+    WiFi.mode(WIFI_STA);
+    delay(10);
+    WiFi.macAddress(kendiMac);
+
+    #ifdef OLED_OPSIYONEL
+    Wire.begin(OLED_SDA, OLED_SCL);
+    if (display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+        display.clearDisplay();
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(10, 20);
+        display.print("SABIT v2");
+        display.display();
+    }
+    #endif
+
+    char buf[13];
+    macToStr(kendiMac, buf);
+    Serial.printf("MAC:%s\n", buf);
+    Serial.printf("sizeof(rapor):%d\n", sizeof(rapor_paket_t));
+
+    if (esp_now_init() != ESP_OK) {
+        Serial.println("ESP-NOW basarisiz!");
+        return;
+    }
+
+    esp_now_peer_info_t peer;
+    memcpy(peer.peer_addr, broadcastAddress, 6);
+    peer.channel = 1;
+    peer.encrypt = false;
+    peer.ifidx = WIFI_IF_STA;
+    esp_now_add_peer(&peer);
+    esp_now_register_recv_cb(OnDataRecv);
+
+    Serial.println("HAZIR");
+}
+
+void loop() {
+    if (sistem_modu == 1) {
+        if (millis() - last_ping >= 600) {
+            last_ping = millis();
+            eski_paket_t ping;
+            ping.paket_turu = 1;
+            memcpy(ping.orijin_mac, kendiMac, 6);
+            ping.rssi = 0;
+            esp_now_send(broadcastAddress, (uint8_t *)&ping, sizeof(ping));
+        }
+    }
+}

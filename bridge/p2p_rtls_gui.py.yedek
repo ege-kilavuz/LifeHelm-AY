@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""
+RTLS Maden Takip Sistemi — GUI
+Çoklu kask takibi, elle isimlendirme, sektör bazlı konum
+"""
+
+import sys, time, threading, serial, queue
+import tkinter as tk
+from tkinter import ttk, scrolledtext, messagebox
+
+# ==================== AYARLAR ====================
+SERI_PORT = "/dev/ttyACM1"
+BAUD_RATE = 115200
+# =================================================
+
+mesaj_kuyrugu = queue.Queue()
+calisiyor = False
+ser = None
+
+# Veri modeli
+# anchorlar: {mac: {"ad": str, "durum": str}}
+# kasklar:   {mac: {"ad": str, "rssi": {anchor_mac: rssi}, "en_yakin": str, "en_yakin_rssi": int, "son_guncelleme": float}}
+
+anchorlar = {}
+kasklar = {}
+log_ekle = lambda msg: mesaj_kuyrugu.put(("LOG", msg))
+
+
+def serial_reader():
+    """Arka planda seri port dinler"""
+    global ser, calisiyor
+    try:
+        ser = serial.Serial(SERI_PORT, BAUD_RATE, timeout=0.5)
+        log_ekle(f"[SISTEM] {SERI_PORT} acildi")
+        calisiyor = True
+    except Exception as e:
+        mesaj_kuyrugu.put(("HATA", str(e)))
+        return
+
+    while calisiyor:
+        try:
+            line = ser.readline().decode('utf-8', errors='ignore').strip()
+            if not line:
+                continue
+        except:
+            break
+
+        try:
+            # NEW_NODE keşfi
+            if line.startswith("NEW_NODE:"):
+                mac = line.split(":")[1]
+                if mac not in anchorlar:
+                    anchorlar[mac] = {"ad": mac[-4:], "durum": "HAZIR"}
+                    log_ekle(f"[KESIF] Anchor: {mac[-4:]}")
+                mesaj_kuyrugu.put(("GUNCELLE",))
+                continue
+
+            # D:ANCHORMAC:KASKMAC:RSSI
+            if line.startswith("D:"):
+                parts = line.split(":")
+                if len(parts) >= 4:
+                    a_mac, k_mac, rssi_str = parts[1], parts[2], parts[3]
+                    try:
+                        rssi = int(rssi_str)
+                    except:
+                        continue
+
+                    # Anchor'ı kaydet
+                    if a_mac not in anchorlar:
+                        anchorlar[a_mac] = {"ad": a_mac[-4:], "durum": "AKTIF"}
+                    anchorlar[a_mac]["durum"] = "AKTIF"
+
+                    # Kask'ı kaydet
+                    if k_mac not in kasklar:
+                        kasklar[k_mac] = {
+                            "ad": k_mac[-4:],
+                            "rssi": {},
+                            "en_yakin": "",
+                            "en_yakin_rssi": -100,
+                            "son_guncelleme": time.time(),
+                        }
+                        log_ekle(f"[KASK] Yeni kask: {k_mac[-4:]}")
+
+                    k = kasklar[k_mac]
+                    k["rssi"][a_mac] = rssi
+                    k["son_guncelleme"] = time.time()
+
+                    # En yakın anchor'u bul
+                    en = max(k["rssi"], key=lambda m: k["rssi"][m])
+                    k["en_yakin"] = en
+                    k["en_yakin_rssi"] = k["rssi"][en]
+
+                    mesaj_kuyrugu.put(("GUNCELLE",))
+
+            # MOD bildirimleri
+            if "MOD:TAKIP" in line:
+                log_ekle("[SISTEM] Takip modu aktif")
+            elif "MOD:KALIBRASYON" in line:
+                log_ekle("[SISTEM] Kalibrasyon basladi")
+
+        except Exception as e:
+            log_ekle(f"[HATA] {e}")
+
+    if ser:
+        try:
+            ser.close()
+        except:
+            pass
+    mesaj_kuyrugu.put(("DURUM", "BAGLI_DEGIL"))
+    calisiyor = False
+
+
+class RTLSApp:
+    def __init__(self, root):
+        self.root = root
+        root.title("RTLS Maden Takip")
+        root.geometry("900x650")
+        root.minsize(700, 500)
+
+        # Renkler
+        self.bg = "#1a1a2e"
+        self.fg = "#e0e0e0"
+        self.accent = "#0f3460"
+        self.green = "#16c79a"
+        self.red = "#e94560"
+        self.yellow = "#f5a623"
+
+        root.configure(bg=self.bg)
+        self.style = ttk.Style()
+        self.style.theme_use("clam")
+
+        self._setup_styles()
+        self._build_ui()
+        self._bind_events()
+
+        # Periyodik güncelleme
+        self.guncelle()
+
+    def _setup_styles(self):
+        s = self.style
+        s.configure("TFrame", background=self.bg)
+        s.configure("TLabel", background=self.bg, foreground=self.fg, font=("Segoe UI", 10))
+        s.configure("TButton", font=("Segoe UI", 10, "bold"))
+        s.configure("Treeview", background="#16213e", foreground=self.fg,
+                     fieldbackground="#16213e", rowheight=28)
+        s.configure("Treeview.Heading", background=self.accent, foreground=self.fg,
+                     font=("Segoe UI", 10, "bold"))
+        s.map("Treeview", background=[("selected", self.accent)])
+
+    def _build_ui(self):
+        # ---- ÜST KONTROL PANELİ ----
+        ust = tk.Frame(self.root, bg=self.bg)
+        ust.pack(fill=tk.X, padx=10, pady=8)
+
+        tk.Label(ust, text="RTLS Maden Takip", font=("Segoe UI", 16, "bold"),
+                 bg=self.bg, fg=self.green).pack(side=tk.LEFT)
+
+        self.durum_label = tk.Label(ust, text="BAĞLI DEĞİL", font=("Segoe UI", 10, "bold"),
+                                    bg=self.bg, fg=self.red)
+        self.durum_label.pack(side=tk.RIGHT)
+
+        # ---- SERİ PORT / KONTROL ----
+        kontrol = tk.Frame(self.root, bg=self.bg)
+        kontrol.pack(fill=tk.X, padx=10, pady=4)
+
+        tk.Label(kontrol, text="Port:", bg=self.bg, fg=self.fg).pack(side=tk.LEFT)
+        self.port_var = tk.StringVar(value=SERI_PORT)
+        self.port_entry = tk.Entry(kontrol, textvariable=self.port_var, width=18,
+                                    bg="#16213e", fg=self.fg, insertbackground=self.fg,
+                                    relief=tk.FLAT, font=("Segoe UI", 10))
+        self.port_entry.pack(side=tk.LEFT, padx=4)
+
+        self.baglan_btn = tk.Button(kontrol, text="BAĞLAN", command=self.baglan,
+                                     bg=self.accent, fg=self.fg,
+                                     font=("Segoe UI", 9, "bold"), relief=tk.FLAT,
+                                     padx=12, pady=2, cursor="hand2")
+        self.baglan_btn.pack(side=tk.LEFT, padx=4)
+
+        self.kalibre_btn = tk.Button(kontrol, text="KALİBRE ET", command=self.kalibre,
+                                      bg="#533483", fg=self.fg,
+                                      font=("Segoe UI", 9, "bold"), relief=tk.FLAT,
+                                      padx=12, pady=2, cursor="hand2", state=tk.DISABLED)
+        self.kalibre_btn.pack(side=tk.LEFT, padx=4)
+
+        self.durum_text = tk.Label(kontrol, text="Beklemede", bg=self.bg, fg=self.fg,
+                                    font=("Segoe UI", 10))
+        self.durum_text.pack(side=tk.LEFT, padx=10)
+
+        # ---- ANA İÇERİK (notebook) ----
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+
+        # --- İŞÇİLER SEKMESİ ---
+        isciler_frame = tk.Frame(self.notebook, bg=self.bg)
+        self.notebook.add(isciler_frame, text="  🪖 İşçiler  ")
+
+        # İşçi listesi (treeview)
+        cols = ("İsim", "Bölge", "RSSI", "Son Görülme", "MAC")
+        self.isciler_tree = ttk.Treeview(isciler_frame, columns=cols, show="headings",
+                                           height=8)
+        for c in cols:
+            self.isciler_tree.heading(c, text=c)
+            self.isciler_tree.column(c, width=120 if c != "MAC" else 160)
+
+        scroll_isc = ttk.Scrollbar(isciler_frame, orient=tk.VERTICAL,
+                                    command=self.isciler_tree.yview)
+        self.isciler_tree.configure(yscrollcommand=scroll_isc.set)
+        self.isciler_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll_isc.pack(side=tk.RIGHT, fill=tk.Y)
+        self.isciler_tree.bind("<Double-1>", self.isim_duzenle_kask)
+
+        # --- ANCHORLAR SEKMESİ ---
+        anchor_frame = tk.Frame(self.notebook, bg=self.bg)
+        self.notebook.add(anchor_frame, text="  📡 Anchor'lar  ")
+
+        cols_a = ("MAC", "İsim", "Durum")
+        self.anchor_tree = ttk.Treeview(anchor_frame, columns=cols_a, show="headings",
+                                          height=8)
+        self.anchor_tree.heading("MAC", text="MAC")
+        self.anchor_tree.heading("İsim", text="İsim")
+        self.anchor_tree.heading("Durum", text="Durum")
+        self.anchor_tree.column("MAC", width=180)
+        self.anchor_tree.column("İsim", width=150)
+        self.anchor_tree.column("Durum", width=100)
+
+        scroll_a = ttk.Scrollbar(anchor_frame, orient=tk.VERTICAL,
+                                  command=self.anchor_tree.yview)
+        self.anchor_tree.configure(yscrollcommand=scroll_a.set)
+        self.anchor_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll_a.pack(side=tk.RIGHT, fill=tk.Y)
+        self.anchor_tree.bind("<Double-1>", self.isim_duzenle_anchor)
+
+        # --- LOG SEKMESİ ---
+        log_frame = tk.Frame(self.notebook, bg=self.bg)
+        self.notebook.add(log_frame, text="  📋 Log  ")
+
+        self.log_text = scrolledtext.ScrolledText(log_frame, bg="#0d1117", fg="#c9d1d9",
+                                                   insertbackground=self.fg,
+                                                   font=("Consolas", 9), relief=tk.FLAT,
+                                                   state=tk.DISABLED)
+        self.log_text.pack(fill=tk.BOTH, expand=True)
+
+        self.log("RTLS Maden Takip Sistemi baslatildi.")
+        self.log(f"Port: {SERI_PORT}")
+
+    def _bind_events(self):
+        self.root.protocol("WM_DELETE_WINDOW", self.kapat)
+
+    def log(self, msg):
+        self.log_text.configure(state=tk.NORMAL)
+        self.log_text.insert(tk.END, msg + "\n")
+        self.log_text.see(tk.END)
+        self.log_text.configure(state=tk.DISABLED)
+
+    def baglan(self):
+        global SERI_PORT, calisiyor, ser
+        if calisiyor:
+            calisiyor = False
+            self.baglan_btn.configure(text="BAĞLAN", bg=self.accent)
+            self.kalibre_btn.configure(state=tk.DISABLED)
+            self.durum_label.configure(text="BAĞLI DEĞİL", fg=self.red)
+            self.log("[SISTEM] Baglanti kesildi")
+            return
+
+        SERI_PORT = self.port_var.get()
+        self.baglan_btn.configure(text="BAĞLANIYOR...", bg="#533483")
+        self.log(f"[SISTEM] {SERI_PORT} baglaniyor...")
+
+        t = threading.Thread(target=serial_reader, daemon=True)
+        t.start()
+        time.sleep(2)
+
+        if calisiyor:
+            self.baglan_btn.configure(text="BAĞLANTIYI KES", bg=self.red)
+            self.kalibre_btn.configure(state=tk.NORMAL)
+            self.durum_label.configure(text="BAĞLI", fg=self.green)
+        else:
+            self.baglan_btn.configure(text="BAĞLAN", bg=self.accent)
+            self.log("[HATA] Baglanti basarisiz!")
+
+    def kalibre(self):
+        global ser
+        if not ser or not calisiyor:
+            return
+        try:
+            ser.write(b"START_CALIB\n")
+            ser.flush()
+            self.log("[SISTEM] Kalibrasyon baslatildi (8sn)")
+            self.durum_text.configure(text="Kalibrasyon...", fg=self.yellow)
+
+            def bekle_ve_bitir():
+                time.sleep(8)
+                if ser and calisiyor:
+                    ser.write(b"STOP_CALIB\n")
+                    ser.flush()
+                    self.log("[SISTEM] Kalibrasyon tamam")
+                    self.durum_text.configure(text="Takip", fg=self.green)
+
+            threading.Thread(target=bekle_ve_bitir, daemon=True).start()
+        except Exception as e:
+            self.log(f"[HATA] Kalibrasyon: {e}")
+
+    def isim_duzenle_anchor(self, event):
+        item = self.anchor_tree.selection()
+        if not item:
+            return
+        degerler = self.anchor_tree.item(item[0], "values")
+        if not degerler or len(degerler) < 1:
+            return
+        mac = degerler[0]
+        self._dialog_isim(mac, anchorlar, "Anchor ismi:")
+
+    def isim_duzenle_kask(self, event):
+        item = self.isciler_tree.selection()
+        if not item:
+            return
+        degerler = self.isciler_tree.item(item[0], "values")
+        if not degerler or len(degerler) < 1:
+            return
+        # column 4 = MAC
+        mac = degerler[4]
+        self._dialog_isim(mac, kasklar, "Isci ismi:")
+
+    def _dialog_isim(self, mac, data_dict, baslik):
+        if mac not in data_dict:
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Isim Duzenle")
+        dialog.geometry("300x120")
+        dialog.configure(bg=self.bg)
+        dialog.transient(self.root)
+        dialog.grab_set()
+
+        tk.Label(dialog, text=baslik, bg=self.bg, fg=self.fg,
+                 font=("Segoe UI", 10)).pack(pady=8)
+        var = tk.StringVar(value=data_dict[mac]["ad"])
+        entry = tk.Entry(dialog, textvariable=var, bg="#16213e", fg=self.fg,
+                          insertbackground=self.fg, font=("Segoe UI", 11),
+                          relief=tk.FLAT, width=25)
+        entry.pack(pady=4)
+        entry.select_range(0, tk.END)
+        entry.focus()
+
+        def kaydet():
+            data_dict[mac]["ad"] = var.get().strip() or mac[-4:]
+            self.log(f"[ISIM] {mac[-4:]} -> {data_dict[mac]['ad']}")
+            dialog.destroy()
+
+        tk.Button(dialog, text="KAYDET", command=kaydet,
+                  bg=self.green, fg="#000", font=("Segoe UI", 10, "bold"),
+                  relief=tk.FLAT, padx=20, pady=4, cursor="hand2").pack(pady=8)
+
+    def guncelle(self):
+        """Periyodik GUI güncellemesi"""
+        # Kuyruktaki mesajları işle
+        try:
+            while True:
+                msg = mesaj_kuyrugu.get_nowait()
+                if msg[0] == "LOG":
+                    self.log(msg[1])
+                elif msg[0] == "HATA":
+                    self.log(f"[HATA] {msg[1]}")
+                    self.durum_label.configure(text="HATA", fg=self.red)
+                elif msg[0] == "DURUM":
+                    self.durum_label.configure(text=msg[1], fg=self.red)
+                elif msg[0] == "GUNCELLE":
+                    self._tablolari_guncelle()
+        except queue.Empty:
+            pass
+
+        self.root.after(500, self.guncelle)
+
+    def _tablolari_guncelle(self):
+        """Ana ekranı yenile"""
+        now = time.time()
+
+        # ---- İşçiler ----
+        for item in self.isciler_tree.get_children():
+            self.isciler_tree.delete(item)
+
+        for mac, k in sorted(kasklar.items(), key=lambda x: x[1].get("ad", "")):
+            ad = k.get("ad", mac[-4:])
+            en_yakin_mac = k.get("en_yakin", "")
+            en_yakin_ad = anchorlar.get(en_yakin_mac, {}).get("ad", en_yakin_mac[-4:]) if en_yakin_mac else "?"
+            rssi = k.get("en_yakin_rssi", 0)
+            sn_gecti = int(now - k.get("son_guncelleme", now))
+
+            if sn_gecti < 5:
+                zaman = "ANLIK"
+            elif sn_gecti < 60:
+                zaman = f"{sn_gecti}sn"
+            else:
+                zaman = f"{sn_gecti//60}dk"
+
+            self.isciler_tree.insert("", tk.END, values=(ad, en_yakin_ad, f"{rssi} dBm", zaman, mac))
+
+        # ---- Anchor'lar ----
+        for item in self.anchor_tree.get_children():
+            self.anchor_tree.delete(item)
+
+        for mac, a in sorted(anchorlar.items(), key=lambda x: x[1].get("ad", "")):
+            ad = a.get("ad", mac[-4:])
+            durum = a.get("durum", "?")
+            self.anchor_tree.insert("", tk.END, values=(mac, ad, durum))
+
+    def kapat(self):
+        global calisiyor
+        calisiyor = False
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = RTLSApp(root)
+    root.mainloop()
